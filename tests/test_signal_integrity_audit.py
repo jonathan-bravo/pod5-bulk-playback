@@ -70,6 +70,85 @@ def run_audit(output, *options, expected="passed"):
     return result
 
 
+def _zero_based_run_info():
+    now = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+    return pod5.RunInfo(
+        acquisition_id="test-run", acquisition_start_time=now, adc_max=32767, adc_min=-32768,
+        context_tags={}, experiment_name="audit-test", flow_cell_id="test", flow_cell_product_code="FLO-MIN114",
+        protocol_name="test", protocol_run_id="test-protocol", protocol_start_time=now, sample_id="test",
+        sample_rate=5000, sequencing_kit="sqk-rbk114-24", sequencer_position="test",
+        sequencer_position_type="MinION", software="test", system_name="test", system_type="test", tracking_id={},
+    )
+
+
+def _write_pod5(path, records):
+    with pod5.Writer(path) as writer:
+        writer.add_reads(records)
+
+
+def test_zero_based_channel_inputs_are_renumbered(tmp_path):
+    """POD5 files that number pores from zero (e.g. squigulator output via
+    blue-crab s2p) must not have their channel-0 reads silently dropped."""
+    info = _zero_based_run_info()
+    reads = []
+    for number, start in ((1, 10), (2, 200), (3, 450)):
+        reads.append(pod5.Read(
+            read_id=uuid.UUID(int=number), pore=pod5.Pore(0, 0, "not_set"),
+            calibration=pod5.Calibration(0, 1), read_number=number, start_sample=start, median_before=0,
+            end_reason=pod5.EndReason(pod5.EndReasonEnum.SIGNAL_POSITIVE, False),
+            run_info=info, signal=np.arange(start, start + 100, dtype=np.int16),
+        ))
+    source = tmp_path / "zero_based.pod5"
+    _write_pod5(source, reads)
+    output = tmp_path / "bulk.fast5"
+    args = converter.parser().parse_args([
+        "convert", str(source), "--output", str(output), "--background-cache", str(CACHE),
+        "--tmp-dir", str(tmp_path / "conversion-index"), "--channels", "2", "--compression", "gzip",
+        "--auxiliary", "none", "--chunk-samples", "31",
+    ])
+    converter.convert(args)
+    report = json.loads(Path(str(output) + ".report.json").read_text())
+    assert report["reads"]["zero_based_channels"] is True
+    assert report["reads"]["intersecting_output"] == 3
+    assert report["reads"]["selected_for_overlay"] == 3
+    assert report["reads"]["retained_outside_output"] == 0
+    # Channel-0 reads land on Channel_1 and survive a full signal audit.
+    with h5py.File(output, "r") as handle:
+        assert "Channel_1" in handle["Raw"]
+    result = run_audit(output)
+    assert result["comparison"]["checked_reads"] == 3
+
+
+def test_mixed_zero_and_one_based_channels_are_renumbered(tmp_path):
+    """When any input uses 0-based numbering, every supplied channel is shifted
+    by +1 so the bulk FAST5 keeps the 1-based Channel_1..N convention without
+    channel collisions."""
+    info = _zero_based_run_info()
+    reads = []
+    for number, (channel, start) in enumerate(((0, 10), (1, 200)), 1):
+        reads.append(pod5.Read(
+            read_id=uuid.UUID(int=number), pore=pod5.Pore(channel, 0, "not_set"),
+            calibration=pod5.Calibration(0, 1), read_number=number, start_sample=start, median_before=0,
+            end_reason=pod5.EndReason(pod5.EndReasonEnum.SIGNAL_POSITIVE, False),
+            run_info=info, signal=np.arange(start, start + 100, dtype=np.int16),
+        ))
+    source = tmp_path / "mixed.pod5"
+    _write_pod5(source, reads)
+    output = tmp_path / "bulk.fast5"
+    args = converter.parser().parse_args([
+        "convert", str(source), "--output", str(output), "--background-cache", str(CACHE),
+        "--tmp-dir", str(tmp_path / "conversion-index"), "--channels", "2", "--compression", "gzip",
+        "--auxiliary", "none", "--chunk-samples", "31",
+    ])
+    converter.convert(args)
+    report = json.loads(Path(str(output) + ".report.json").read_text())
+    assert report["reads"]["zero_based_channels"] is True
+    assert report["reads"]["intersecting_output"] == 2
+    assert report["reads"]["selected_for_overlay"] == 2
+    result = run_audit(output)
+    assert result["comparison"]["checked_reads"] == 2
+
+
 @pytest.mark.parametrize("flags,checked", [
     ([], 6),
     (["--exclude-forced"], 5),

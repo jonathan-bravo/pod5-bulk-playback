@@ -24,6 +24,12 @@ Defaults chosen for this project:
 - VBZ compression is used; and
 - reconstructed auxiliary tables and device metadata are written.
 
+POD5 inputs that number pores from zero — for example squigulator output
+converted with `blue-crab s2p` — are accepted: channels are renumbered to the
+1-based `Channel_1..N` playback convention and the conversion report records
+`reads.zero_based_channels: true`. The shift applies to every supplied file,
+so one numbering convention should be used per conversion.
+
 Multiple POD5 shards do **not** restore a read that MinKNOW already truncated.
 A following shard contains later read records, not the missing continuation of
 an unblocked read. Excluding forced reads replaces their intervals with donor

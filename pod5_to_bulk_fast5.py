@@ -341,11 +341,20 @@ def build_index(inputs: list[Path], database: Path, exclude_forced: bool) -> dic
             raise ValueError(
                 f"Inputs contain {len(runs)} acquisition IDs; one output must represent one run"
             )
-        min_start, max_end, max_channel = con.execute(
-            "SELECT min(start), max(start+samples), max(channel) FROM reads"
+        min_start, max_end, min_channel, max_channel = con.execute(
+            "SELECT min(start), max(start+samples), min(channel), max(channel) FROM reads"
         ).fetchone()
         if min_start is None:
             raise ValueError("No reads remain after filtering")
+        # Some producers number pores from zero (for example squigulator output
+        # converted with blue-crab s2p). MinKNOW bulk playback uses the 1-based
+        # Channel_1..N convention, so renumber 0-based inputs instead of
+        # silently dropping reads recorded on channel 0.
+        zero_based_channels = int(min_channel) == 0
+        if zero_based_channels:
+            con.execute("UPDATE reads SET channel = channel + 1")
+            con.commit()
+            log("Renumbered 0-based input channels to the 1-based MinKNOW convention (channel N -> Channel_{N+1})")
         bad = []
         for channel, in con.execute("SELECT DISTINCT channel FROM reads"):
             vals = con.execute(
@@ -361,7 +370,8 @@ def build_index(inputs: list[Path], database: Path, exclude_forced: bool) -> dic
             "end_reasons": dict(end_reasons),
             "source_min_start": source_start, "source_max_end": source_end,
             "min_start": int(min_start), "max_end": int(max_end),
-            "max_channel": int(max_channel), "run_info": info,
+            "min_channel": int(min_channel), "max_channel": int(max_channel),
+            "zero_based_channels": zero_based_channels, "run_info": info,
         }
     finally:
         con.close()
@@ -615,6 +625,7 @@ def conversion_report(args, summary, inputs, output, cache_path, database, origi
             "excluded_at_output_boundary": crossing if args.complete_reads_only else 0,
             "clipped_at_output_boundary": 0 if args.complete_reads_only else crossing,
             "retained_outside_output": summary["kept"] - intersecting,
+            "zero_based_channels": summary["zero_based_channels"],
         },
         "timeline": {
             "sample_rate": rate, "channels": channels,

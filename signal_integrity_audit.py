@@ -124,7 +124,7 @@ def choose_reads(con, mode, budget, seed, origin, duration):
             "all_eligible_reads_selected": selected == total}
 
 
-def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None):
+def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None, channel_shift=0):
     counts = collections.Counter()
     details = []
     checked_channels = set()
@@ -158,7 +158,9 @@ def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None):
                         raise ValueError(f"Unexpected or duplicate read returned from {path}: {read_id}")
                     row = pending.pop(read_id)
                     _, _, _, channel, start, samples, offset, scale = row
-                    if (read.start_sample, read.sample_count, read.pore.channel) != (start, samples, channel):
+                    # channel_shift accounts for 0-based inputs renumbered to the
+                    # 1-based MinKNOW convention during indexing (channel N -> N+1).
+                    if (read.start_sample, read.sample_count, read.pore.channel + channel_shift) != (start, samples, channel):
                         raise ValueError(f"Source metadata changed during audit: {path}: {read_id}")
                     raw = bulk[f"Raw/Channel_{channel}"]
                     if channel not in checked_channels:
@@ -301,6 +303,7 @@ def audit(args, converter):
                 converter.log(f"Audit: checking {result['selection']['selected_reads']} read signals")
                 result["comparison"] = compare_signals(
                     con, bulk, origin, duration, summary["run_info"], args.chunk_samples, converter.log,
+                    channel_shift=1 if summary["zero_based_channels"] else 0,
                 )
                 comparisons = result["comparison"]
                 if any(comparisons[key] for key in ("mismatched_reads", "missing_reads", "calibration_mismatches")):
