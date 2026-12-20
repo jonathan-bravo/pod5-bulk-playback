@@ -108,6 +108,38 @@ def compression_args(name: str) -> dict:
     return {}
 
 
+def channel_calibration_target(offsets, scales) -> tuple[float, float]:
+    """The single calibration a bulk FAST5 channel can express.
+
+    Producers such as squigulator (via blue-crab s2p) can give every read its
+    own calibration offset while keeping the physical current constant. A bulk
+    FAST5 channel carries one calibration, so use the median of the channel's
+    reads: robust to outliers and identical to the shared value when all reads
+    already agree.
+    """
+    return float(np.median(offsets)), float(np.median(scales))
+
+
+def rescale_signal(
+    signal: np.ndarray,
+    source_offset: float,
+    source_scale: float,
+    target_offset: float,
+    target_scale: float,
+) -> np.ndarray:
+    """Re-express ADC counts under a channel's target calibration, preserving current.
+
+    ONT calibration maps ADC to current as pA = (ADC + offset) * scale. When a
+    read's calibration differs from the channel target, shift its ADC counts so
+    the physical current of every read is unchanged; only the ADC
+    representation changes. Returns the input unchanged when calibrations match.
+    """
+    if (source_offset, source_scale) == (target_offset, target_scale):
+        return signal
+    pa = (signal.astype(np.float32) + source_offset) * source_scale
+    return np.clip(np.rint(pa / target_scale - target_offset), -32768, 32767).astype(np.int16)
+
+
 def make_background(args: argparse.Namespace) -> None:
     source = Path(args.template).resolve()
     output = Path(args.output).resolve()
@@ -355,15 +387,23 @@ def build_index(inputs: list[Path], database: Path, exclude_forced: bool) -> dic
             con.execute("UPDATE reads SET channel = channel + 1")
             con.commit()
             log("Renumbered 0-based input channels to the 1-based MinKNOW convention (channel N -> Channel_{N+1})")
-        bad = []
+        # Per-read calibration can vary within a channel (squigulator output
+        # assigns every read its own offset). The bulk FAST5 format expresses
+        # one calibration per channel, so conversion rescales each read's ADC
+        # onto the channel's median calibration; record which channels vary.
+        varied = []
         for channel, in con.execute("SELECT DISTINCT channel FROM reads"):
             vals = con.execute(
                 "SELECT DISTINCT offset,scale FROM reads WHERE channel=?", (channel,)
             ).fetchall()
-            if len(vals) != 1:
-                bad.append(channel)
-        if bad:
-            raise ValueError(f"Calibration changes within channels {bad}; unsupported without rescaling")
+            if len(vals) > 1:
+                varied.append(channel)
+        if varied:
+            log(
+                "Per-read calibration varies within channels "
+                f"{varied}; rescaling each channel's signal onto its median "
+                "calibration (current-preserving)"
+            )
         info = json.loads(runs[0][1])
         return {
             "total": total, "kept": kept, "removed": removed,
@@ -371,7 +411,8 @@ def build_index(inputs: list[Path], database: Path, exclude_forced: bool) -> dic
             "source_min_start": source_start, "source_max_end": source_end,
             "min_start": int(min_start), "max_end": int(max_end),
             "min_channel": int(min_channel), "max_channel": int(max_channel),
-            "zero_based_channels": zero_based_channels, "run_info": info,
+            "zero_based_channels": zero_based_channels,
+            "calibration_varied_channels": varied, "run_info": info,
         }
     finally:
         con.close()
@@ -460,7 +501,10 @@ def scalar_or_nan(value):
     return value if value is not None else np.nan
 
 
-def write_auxiliary_channel(out: h5py.File, cache: h5py.File, channel: int, rows, origin: int, duration: int):
+def write_auxiliary_channel(
+    out: h5py.File, cache: h5py.File, channel: int, rows, origin: int, duration: int,
+    target_offset: float, target_scale: float,
+):
     # Reads: one reconstructed record per POD5 read, rather than MinKNOW's internal segments.
     read_dtype = cache["/schema/IntermediateData/Channel_1/Reads"].dtype
     arr = np.zeros(len(rows), dtype=read_dtype)
@@ -468,12 +512,17 @@ def write_auxiliary_channel(out: h5py.File, cache: h5py.File, channel: int, rows
     for i, row in enumerate(rows):
         start = int(row[4]) - origin
         length = max(0, min(duration, start + int(row[5])) - max(0, start))
+        # median_before/median describe the written signal, so express them
+        # under the same channel calibration as the raw signal.
+        median_before = float(row[9])
+        if (row[10], row[11]) != (target_offset, target_scale):
+            median_before = (median_before + row[10]) * row[11] / target_scale - target_offset
         values = {
             "read_id": row[1].encode(), "end_reason": END_REASON.get(row[7], 0),
             "read_number": row[6], "read_start": max(0, start), "read_length": length,
             "classification": READ_CLASS_STRAND, "pen_classification": READ_CLASS_STRAND,
             "modal_classification": READ_CLASS_STRAND, "channel_config": row[3],
-            "median_before": row[9], "median": row[9],
+            "median_before": median_before, "median": median_before,
             "num_reads_since_mux_change": row[17], "time_since_mux_change": row[18],
         }
         for key, value in values.items():
@@ -626,6 +675,7 @@ def conversion_report(args, summary, inputs, output, cache_path, database, origi
             "clipped_at_output_boundary": 0 if args.complete_reads_only else crossing,
             "retained_outside_output": summary["kept"] - intersecting,
             "zero_based_channels": summary["zero_based_channels"],
+            "calibration_varied_channels": summary["calibration_varied_channels"],
         },
         "timeline": {
             "sample_rate": rate, "channels": channels,
@@ -715,7 +765,9 @@ def convert(args: argparse.Namespace) -> None:
                     (channel, *window_params),
                 ).fetchall()
                 if rows:
-                    target_offset, target_scale = float(rows[0][10]), float(rows[0][11])
+                    target_offset, target_scale = channel_calibration_target(
+                        [float(row[10]) for row in rows], [float(row[11]) for row in rows]
+                    )
                 else:
                     bg_group = cache[f"/background/Channel_{channel}"]
                     target_offset = float(bg_group.attrs["offset"])
@@ -754,7 +806,10 @@ def convert(args: argparse.Namespace) -> None:
                     while j < len(rows) and rows[j][4] - origin < end:
                         row = rows[j]
                         read_start = int(row[4]) - origin
-                        signal = signals[row[1]]
+                        signal = rescale_signal(
+                            signals[row[1]], float(row[10]), float(row[11]),
+                            target_offset, target_scale,
+                        )
                         left = max(start, read_start)
                         right = min(end, read_start + len(signal))
                         if right > left:
@@ -763,7 +818,10 @@ def convert(args: argparse.Namespace) -> None:
                     dset[start:end] = data
                 del signals
                 if args.auxiliary == "reconstructed":
-                    write_auxiliary_channel(out, cache, channel, rows, origin, duration)
+                    write_auxiliary_channel(
+                        out, cache, channel, rows, origin, duration,
+                        target_offset, target_scale,
+                    )
                 if channel % 16 == 0 or channel == channels:
                     log(f"Wrote channel {channel}/{channels}")
             if args.auxiliary == "reconstructed" and args.device_metadata:

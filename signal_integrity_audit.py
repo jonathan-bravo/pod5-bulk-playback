@@ -124,11 +124,24 @@ def choose_reads(con, mode, budget, seed, origin, duration):
             "all_eligible_reads_selected": selected == total}
 
 
-def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None, channel_shift=0):
+def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None, channel_shift=0, converter=None):
     counts = collections.Counter()
     details = []
     checked_channels = set()
     source_paths = dict(con.execute("SELECT id,path FROM files"))
+    # The converter rescales reads whose per-read calibration differs onto one
+    # target calibration per channel (the median of the channel's reads).
+    # Recompute the same target from the source index and verify the bulk
+    # signal against the rescaled source, not the raw source ADC.
+    targets = {}
+    for (channel,) in con.execute("SELECT DISTINCT channel FROM audit_reads ORDER BY channel"):
+        offsets, scales = [], []
+        for offset, scale in con.execute(
+            "SELECT offset, scale FROM audit_reads WHERE channel=?", (channel,)
+        ):
+            offsets.append(offset)
+            scales.append(scale)
+        targets[channel] = converter.channel_calibration_target(offsets, scales)
 
     def problem(kind, row, **extra):
         counts[kind] += 1
@@ -158,6 +171,8 @@ def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None, 
                         raise ValueError(f"Unexpected or duplicate read returned from {path}: {read_id}")
                     row = pending.pop(read_id)
                     _, _, _, channel, start, samples, offset, scale = row
+                    if (offset, scale) != targets[channel]:
+                        counts["rescaled_reads"] += 1
                     # channel_shift accounts for 0-based inputs renumbered to the
                     # 1-based MinKNOW convention during indexing (channel N -> N+1).
                     if (read.start_sample, read.sample_count, read.pore.channel + channel_shift) != (start, samples, channel):
@@ -165,10 +180,11 @@ def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None, 
                     raw = bulk[f"Raw/Channel_{channel}"]
                     if channel not in checked_channels:
                         checked_channels.add(channel)
+                        target_offset, target_scale = targets[channel]
                         attrs = raw["Meta"].attrs
                         expected_digitisation = int(info["adc_max"]) - int(info["adc_min"]) + 1
-                        expected = {"offset": offset, "digitisation": expected_digitisation,
-                                    "range": expected_digitisation * scale,
+                        expected = {"offset": target_offset, "digitisation": expected_digitisation,
+                                    "range": expected_digitisation * target_scale,
                                     "sample_rate": int(info["sample_rate"])}
                         for key, value in expected.items():
                             actual = float(attrs.get(key, float("nan")))
@@ -185,7 +201,10 @@ def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None, 
                     first = None
                     for begin in range(left, right, chunk_samples):
                         stop = min(right, begin + chunk_samples)
-                        expected = signal[begin-start:stop-start]
+                        expected = converter.rescale_signal(
+                            signal[begin-start:stop-start], offset, scale,
+                            target_offset, target_scale,
+                        )
                         actual = raw["Signal"][begin-origin:stop-origin]
                         different = np.flatnonzero(expected != actual)
                         mismatches += len(different)
@@ -202,7 +221,7 @@ def compare_signals(con, bulk, origin, duration, info, chunk_samples, log=None, 
                 for row in pending.values():
                     problem("missing_reads", row)
     keys = ("checked_reads", "checked_samples", "matching_reads", "mismatched_reads",
-            "mismatched_samples", "missing_reads", "calibration_mismatches")
+            "mismatched_samples", "missing_reads", "calibration_mismatches", "rescaled_reads")
     return {**{key: counts[key] for key in keys}, "calibration_channels_checked": len(checked_channels),
             "details": details, "detail_limit": DETAIL_LIMIT,
             "sample_count_note": "Samples are counted per read; overlapping samples can be counted more than once."}
@@ -303,7 +322,7 @@ def audit(args, converter):
                 converter.log(f"Audit: checking {result['selection']['selected_reads']} read signals")
                 result["comparison"] = compare_signals(
                     con, bulk, origin, duration, summary["run_info"], args.chunk_samples, converter.log,
-                    channel_shift=1 if summary["zero_based_channels"] else 0,
+                    channel_shift=1 if summary["zero_based_channels"] else 0, converter=converter,
                 )
                 comparisons = result["comparison"]
                 if any(comparisons[key] for key in ("mismatched_reads", "missing_reads", "calibration_mismatches")):

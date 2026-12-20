@@ -149,6 +149,55 @@ def test_mixed_zero_and_one_based_channels_are_renumbered(tmp_path):
     assert result["comparison"]["checked_reads"] == 2
 
 
+def test_per_read_calibration_variations_are_rescaled(tmp_path):
+    """Squigulator-style inputs give every read its own calibration offset while
+    keeping the physical current constant. A bulk FAST5 channel can express only
+    one calibration, so conversion must rescale each read's ADC onto the channel
+    target (median calibration) preserving pA, and the audit must verify it."""
+    info = _zero_based_run_info()
+    offsets = (0.0, 10.0, -30.0, 30.0)
+    reads = []
+    for number, (offset, start) in enumerate(zip(offsets, (10, 200, 450, 700)), 1):
+        reads.append(pod5.Read(
+            read_id=uuid.UUID(int=number), pore=pod5.Pore(0, 0, "not_set"),
+            calibration=pod5.Calibration(offset, 1.0), read_number=number, start_sample=start,
+            median_before=offset, end_reason=pod5.EndReason(pod5.EndReasonEnum.SIGNAL_POSITIVE, False),
+            run_info=info, signal=np.arange(start, start + 100, dtype=np.int16),
+        ))
+    source = tmp_path / "varying_calibration.pod5"
+    _write_pod5(source, reads)
+    output = tmp_path / "bulk.fast5"
+    args = converter.parser().parse_args([
+        "convert", str(source), "--output", str(output), "--background-cache", str(CACHE),
+        "--tmp-dir", str(tmp_path / "conversion-index"), "--channels", "2", "--compression", "gzip",
+        "--auxiliary", "none", "--chunk-samples", "31",
+    ])
+    converter.convert(args)
+    report = json.loads(Path(str(output) + ".report.json").read_text())
+    # 0-based channel 0 is renumbered to Channel_1 and flagged as calibration-varied.
+    assert report["reads"]["zero_based_channels"] is True
+    assert report["reads"]["calibration_varied_channels"] == [1]
+    assert report["reads"]["intersecting_output"] == 4
+    target_offset, target_scale = converter.channel_calibration_target(list(offsets), [1.0] * 4)
+    assert (target_offset, target_scale) == (5.0, 1.0)
+    with h5py.File(output, "r") as handle:
+        attrs = handle["Raw/Channel_1/Meta"].attrs
+        assert float(attrs["offset"]) == target_offset
+        assert float(attrs["range"]) == (int(info.adc_max) - int(info.adc_min) + 1) * target_scale
+        # Current is preserved: each read's bulk ADC equals its source ADC
+        # shifted by (source offset - target offset), so pA is unchanged.
+        signal = handle["Raw/Channel_1/Signal"][()]
+        for number, offset in enumerate(offsets, 1):
+            start = (10, 200, 450, 700)[number - 1]
+            expected = np.rint(np.arange(start, start + 100, dtype=np.float32) + offset - target_offset)
+            assert np.array_equal(signal[start:start + 100], expected.astype(np.int16))
+    # The audit independently recomputes the target and verifies the rescaled signal.
+    result = run_audit(output)
+    assert result["comparison"]["checked_reads"] == 4
+    assert result["comparison"]["matching_reads"] == 4
+    assert result["comparison"]["rescaled_reads"] == 4
+
+
 @pytest.mark.parametrize("flags,checked", [
     ([], 6),
     (["--exclude-forced"], 5),

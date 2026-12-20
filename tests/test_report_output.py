@@ -40,7 +40,7 @@ def test_report_publication_and_failed_forced_rebuild(
             "run_info": info, "total": 0, "kept": 0, "removed": 0,
             "end_reasons": {}, "source_min_start": 10, "source_max_end": 100,
             "min_start": 25, "max_end": 50, "max_channel": 1,
-            "zero_based_channels": False,
+            "zero_based_channels": False, "calibration_varied_channels": [],
         }
 
     monkeypatch.setattr(converter, "build_index", index)

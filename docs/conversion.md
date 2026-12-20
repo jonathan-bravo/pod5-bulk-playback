@@ -30,6 +30,15 @@ converted with `blue-crab s2p` — are accepted: channels are renumbered to the
 `reads.zero_based_channels: true`. The shift applies to every supplied file,
 so one numbering convention should be used per conversion.
 
+Producers such as squigulator (via `blue-crab s2p`) can also give every read
+its own calibration offset while keeping the physical current constant. A bulk
+FAST5 channel can express only one calibration, so conversion rescales each
+read's ADC onto the channel's median calibration: `pA = (ADC + offset) × scale`
+is preserved exactly and only the ADC representation changes. Affected channels
+are recorded in `reads.calibration_varied_channels`. This is independent of
+reads per channel: a channel with one read or a million reads emits the same
+`max(512, largest source channel)` output channels.
+
 Multiple POD5 shards do **not** restore a read that MinKNOW already truncated.
 A following shard contains later read records, not the missing continuation of
 an unblocked read. Excluding forced reads replaces their intervals with donor

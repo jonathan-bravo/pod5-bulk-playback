@@ -42,7 +42,7 @@ def test_report_flags_and_output_counts(tmp_path, seconds, hours):
         "end_reasons": {"unblock": {"total": 2, "retained": 0, "excluded": 2}},
         "source_min_start": 0, "source_max_end": origin + duration + 100,
         "min_start": origin, "max_end": origin + duration + 100,
-        "zero_based_channels": False,
+        "zero_based_channels": False, "calibration_varied_channels": [],
     }
     report = converter.conversion_report(
         args, summary, [source], output, tmp_path / "cache.h5", database,

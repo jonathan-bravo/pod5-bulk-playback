@@ -38,9 +38,14 @@ report. Old conversions without a report are not supported by this command.
 - Check output channel dimensions, sample rate, and signed 16-bit signal type.
 - Recover the expected retained intervals, respecting forced-read filtering,
   channel limits, clipping, and complete-read windows.
-- Compare source ADC values **exactly** against their output locations. Calibration
-  metadata is checked for channels with audited reads. Clipped reads are compared
-  only over their expected output interval.
+- Compare source ADC values **exactly** against their output locations. For
+  channels whose reads carry differing per-read calibrations, the audit
+  recomputes the converter's target calibration (median of the channel's source
+  reads) and compares the source ADC rescaled onto that target, so the physical
+  current (pA) is what gets verified. `rescaled_reads` counts reads whose source
+  calibration differs from the channel target. Calibration metadata is checked
+  for channels with audited reads. Clipped reads are compared only over their
+  expected output interval.
 - Scan **all selected read intervals** for same-channel overlaps, even in sampled
   mode. Overlapping reads are reported as conflicts, including when their shared
   samples agree. A conflicting overlap is not silently counted as successful
